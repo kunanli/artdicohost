@@ -37,6 +37,16 @@ assert.equal(snapshotBytes.length, manifest.snapshot.bytes); assert.equal(sha(sn
 const snapshot = JSON.parse(snapshotBytes), checked = publicContentEnvelope(snapshot);
 assert.ok(checked, 'captured publication must pass the actual public envelope boundary, with no toy fallback');
 assert.equal(snapshot.revision, manifest.snapshot.revision); assert.equal(snapshot.publishedAt, manifest.snapshot.publishedAt);
+const expectedName = process.env.ARTDICO_EXPECTED_ORGANIZATION_NAME;
+const expectedLogoId = process.env.ARTDICO_EXPECTED_ORGANIZATION_LOGO_ID;
+let expectedOrganization;
+if (expectedName !== undefined || expectedLogoId !== undefined) {
+  assert.ok(expectedName?.trim() && /^[a-f0-9]{64}\.(?:png|jpg|webp)$/u.test(expectedLogoId ?? ''), 'an expected organization needs both its public name and its exact logo ID');
+  const matches = (snapshot.content.organizations ?? []).filter(item => item.name === expectedName);
+  assert.equal(matches.length, 1, 'the expected organization occurs once in the captured public snapshot');
+  expectedOrganization = matches[0];
+  assert.ok(expectedOrganization.logoId === expectedLogoId && expectedOrganization.logoUrl === '/api/public/portraits/' + expectedLogoId, 'the expected organization references the exact expected public logo');
+}
 const rawGuestCount=snapshot.content.guests.length;
 assert.equal(rawGuestCount,manifest.counts.guests,'raw published profile count matches this exact manifest');
 const organizationCount = snapshot.content.organizations.length;
@@ -236,6 +246,30 @@ async function loadLogos(f) {
   f.releaseLogos();
   for(const image of await f.page.locator('[data-organization-id] img').all()){await image.evaluate(node=>{const row=node.closest('[data-organization-id]');row?.dispatchEvent(new CustomEvent('artdico:organization-reveal',{bubbles:true,detail:{id:row.id}}));row?.scrollIntoView({block:'center',behavior:'instant'});});await image.evaluate(node=>new Promise(resolve=>{const done=()=>{if(node.closest('.ah-organization-image')?.hidden||node.complete&&node.naturalWidth>0&&node.closest('.ah-organization-image')?.dataset.logoPresentation!=='pending')resolve();else setTimeout(done,10);};done();}));if(await image.isVisible())await image.evaluate(node=>node.decode());}
   await f.page.evaluate(() => document.fonts.ready);
+}
+
+async function expectedOrganizationArtwork(f, rows) {
+  if (!expectedOrganization) return null;
+  const row = rows.find(item => item.id === expectedOrganization.id);
+  assert.ok(row?.artwork === 'published-white' && !row.frameHidden && row.whiteMask, 'the expected organization renders its own visible white logo');
+  assert.ok(new URL(row.source, SITE).pathname === expectedOrganization.logoUrl, 'the visible logo uses the exact expected public bytes');
+  const { page } = f;
+  const card = page.locator('#organization-' + expectedOrganization.id + ' .ah-organization-card');
+  const labelMatches = ({ id, name, language }) => {
+    const card = document.querySelector('#organization-' + id + ' .ah-organization-card');
+    if (!card) return false;
+    const suffix = card.tagName !== 'A' ? '' : language === 'en' ? ' · Open organization website (new window)' : ' · 打开组织页面（新窗口）';
+    return document.documentElement.lang === language && card.querySelector('h3')?.textContent === name && card.getAttribute('aria-label') === name + suffix;
+  };
+  const identity = { id: expectedOrganization.id, name: expectedOrganization.name };
+  await page.waitForFunction(labelMatches, { ...identity, language: 'zh-CN' });
+  await page.locator('.ah-language-switch [data-language="en"]').click();
+  await page.waitForFunction(labelMatches, { ...identity, language: 'en' });
+  assert.equal(await card.locator('img').isVisible(), true, 'the expected logo stays visible in English');
+  await noOverflow(f);
+  await page.locator('.ah-language-switch [data-language="zh-CN"]').click();
+  await page.waitForFunction(labelMatches, { ...identity, language: 'zh-CN' });
+  return { logoId: expectedLogoId, languages: ['zh-CN', 'en'], whiteMask: row.whiteMask, slot: row.slot };
 }
 // DOM geometry can be correct even when a subset font renders missing Han
 // characters as blank advances or generic tofu. Inspect actual font raster ink,
@@ -572,7 +606,12 @@ try {
       const renderedAttendance=await f.page.locator('[data-guest-id]').evaluateAll(nodes=>({attending:nodes.filter(node=>node.dataset.guestAttendance==='attending').length,pending:nodes.filter(node=>node.dataset.guestAttendance==='pending').length}));
       assert.deepEqual(renderedGuestIds,safePublicIds,'each actual viewport retains the complete safe captured guest ID collection');
       assert.deepEqual(renderedAttendance,{attending:attendanceProof.displayedAttending,pending:attendanceProof.displayedPending},'actual DOM attendance counts come only from the original captured proof');
+      const previousStage = stage;
+      if (expectedOrganization) stage = 'expected-organization';
+      const expectedArtwork = await expectedOrganizationArtwork(f, after);
+      stage = previousStage;
       reports.push({ name: 'actual-public-' + width, width, exactCapturedSnapshot: true, exactRawImageHashesVerified: true, renderedGuestIds,
+        ...(expectedArtwork ? { expectedOrganization: expectedArtwork } : {}),
         guestAttendance:{source:'unchanged captured proof',...renderedAttendance},bounds: after, collage, text, portraits, animation, automaticPortraits, screenshots: await shots(f, 'actual') });
     } finally { f.releaseLogos(); await f.context.close(); }
   }
@@ -689,6 +728,7 @@ finally {
     syntheticImageVariants: synthetic.map(({ kind, width, height, id }) => ({ kind, width, height, id })), reports, pageErrors, ...(failure ? { failure } : {}) };
   await writeFile(resolve(evidence, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   const summary = { ok: report.ok, cases: report.passedCases, expectedCases: 13, actualFixture: true, publicHtmlSha256: report.publicHtmlSha256, snapshotSha256: report.capture.snapshotSha256,
+    ...(expectedOrganization ? { expectedOrganizationCheckedWidths: actualReports.filter(item => item.expectedOrganization).map(item => item.width) } : {}),
     sourceCommit: report.gitHeadAtRun, captureSourceCommit: manifest.sourceCommit, actualRawLogosTested:report.actualRawLogosRendered,actualRawPortraitsTested:report.actualRawPortraitsRendered,actualRawCoversTested:report.actualRawCoversRendered,actualCollageCases:actualReports.filter(item=>item.collage).length,actualDecodedCoverChecks:actualReports.reduce((sum,item)=>sum+(item.collage?.decodedCovers||0),0),actualAutomaticPortraitsChecked:actualReports.some(item=>item.automaticPortraits), defaultReferenceLogosRendered,
     guestCount:rawGuestCount,rawGuestCount,visibleGuestCount,actualGuestCardsChecked:actualReports.reduce((total,item)=>total+item.text.length,0),actualReferenceSpellingsChecked:actualSpellingBoundaryIds.length,attendanceProof,organizationCount: snapshot.content.organizations.length, pageErrorCount: pageErrors.length,
     actualFieldCoverage,
